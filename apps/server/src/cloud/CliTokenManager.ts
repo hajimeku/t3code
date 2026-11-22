@@ -280,6 +280,13 @@ export class CloudCliTokenManager extends Context.Service<
       CloudCliTokenManagerError | Terminal.QuitError
     >;
     readonly getExisting: Effect.Effect<Option.Option<PersistedToken>, CloudCliTokenManagerError>;
+    readonly peek: Effect.Effect<
+      Option.Option<{
+        readonly token: PersistedToken;
+        readonly needsRefresh: boolean;
+      }>,
+      CloudCliTokenManagerError
+    >;
     readonly hasCredential: Effect.Effect<boolean, CloudCliTokenManagerError>;
     readonly store: (token: PersistedToken) => Effect.Effect<void, CloudCliTokenManagerError>;
     readonly clear: Effect.Effect<void, CloudCliTokenManagerError>;
@@ -404,10 +411,10 @@ const pollDeviceToken = Effect.fn("cloud.cli_token.poll_device_token")(function*
     const response = yield* HttpClientRequest.post(metadata.tokenEndpoint).pipe(
       HttpClientRequest.bodyUrlParams(params),
       httpClient.execute,
-      Effect.asSome,
+      Effect.timeoutOption(OAUTH_REQUEST_TIMEOUT),
       Effect.catchIf(isTransportError, () => Effect.succeedNone),
     );
-    // Retry transport errors and 5xx while the device code is valid, backing off per RFC 8628 §3.5. Drain bodies to reuse connections.
+    // Retry transport errors, timeouts and 5xx while the device code is valid, backing off per RFC 8628 §3.5. Drain bodies to reuse connections.
     if (Option.isNone(response) || response.value.status >= 500) {
       if (Option.isSome(response)) yield* Effect.ignore(response.value.text);
       interval = Duration.sum(interval, DEVICE_AUTHORIZATION_SLOW_DOWN_INCREMENT);
@@ -605,6 +612,17 @@ export const make = Effect.gen(function* () {
       Effect.provide(services),
     ),
   );
+  const peek = semaphore.withPermits(1)(
+    Effect.gen(function* () {
+      const stored = yield* read();
+      const now = yield* Clock.currentTimeMillis;
+      return Option.map(stored, (token) => ({
+        token,
+        needsRefresh: token.expiresAtEpochMs - CLOUD_CLI_OAUTH_REFRESH_EARLY_MS <= now,
+      }));
+    }).pipe(Effect.mapError((cause) => new CloudCliCredentialReadError({ cause }))),
+  );
+
   const hasCredential = semaphore.withPermits(1)(
     read().pipe(
       Effect.map(Option.isSome),
@@ -639,7 +657,7 @@ export const make = Effect.gen(function* () {
     );
   });
 
-  return CloudCliTokenManager.of({ get, getExisting, hasCredential, store, clear });
+  return CloudCliTokenManager.of({ get, getExisting, peek, hasCredential, store, clear });
 });
 
 export const layer = Layer.effect(CloudCliTokenManager, make);

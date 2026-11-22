@@ -58,6 +58,12 @@ function protocolVersionOf(entry: unknown): string | null {
   return typeof version === "string" && version.length > 0 ? version : null;
 }
 
+function replyToServerRequest(envelope: JsonRpcEnvelope): unknown {
+  return envelope.method === "ping"
+    ? { jsonrpc: "2.0", id: envelope.id, result: {} }
+    : { jsonrpc: "2.0", id: envelope.id, error: { code: -32601, message: "Method not found" } };
+}
+
 export interface McpToolSessionOptions {
   readonly endpoint: string;
   readonly authorization: string;
@@ -94,14 +100,18 @@ export const mcpToolSession = (
 
   const send = Effect.fn("AcpMcpStdioBridge.send")(function* (
     message: unknown,
-  ): Effect.fn.Return<ReadonlyArray<unknown>, AcpMcpBridgeError> {
+  ): Effect.fn.Return<ReadonlyArray<unknown>, AcpMcpBridgeError, Scope.Scope> {
+    const controller = yield* Effect.acquireRelease(
+      Effect.sync(() => new AbortController()),
+      (controller) => Effect.sync(() => controller.abort()),
+    );
     const response = yield* Effect.tryPromise({
-      try: (signal) =>
+      try: () =>
         fetchImplementation(options.endpoint, {
           method: "POST",
           headers: { "content-type": "application/json", ...headers() },
           body: JSON.stringify(message),
-          signal,
+          signal: controller.signal,
         }),
       catch: bridgeError,
     });
@@ -112,12 +122,18 @@ export const mcpToolSession = (
         message: `T3 Code MCP endpoint responded with HTTP ${response.status}.`,
       });
     }
-    const payloads = yield* Stream.runCollect(responsePayloads(response, bridgeError));
-    for (const payload of payloads) {
+    const payloads: Array<unknown> = [];
+    yield* Stream.runForEach(responsePayloads(response, bridgeError), (payload) => {
       protocolVersion = protocolVersionOf(payload) ?? protocolVersion;
-    }
+      const envelope = asEnvelope(payload);
+      if (envelope?.id !== undefined && typeof envelope.method === "string") {
+        return send(replyToServerRequest(envelope)).pipe(Effect.asVoid);
+      }
+      payloads.push(payload);
+      return Effect.void;
+    });
     return payloads;
-  });
+  }, Effect.scoped);
 
   const request = Effect.fn("AcpMcpStdioBridge.request")(function* (
     method: string,
@@ -138,10 +154,14 @@ export const mcpToolSession = (
     sessionId === null
       ? Effect.void
       : Effect.tryPromise({
-          try: () =>
-            fetchImplementation(options.endpoint, { method: "DELETE", headers: headers() }),
+          try: (signal) =>
+            fetchImplementation(options.endpoint, { method: "DELETE", headers: headers(), signal }),
           catch: bridgeError,
-        }).pipe(Effect.flatMap(discardResponseBody), Effect.ignore),
+        }).pipe(
+          Effect.flatMap(discardResponseBody),
+          Effect.timeoutOption("10 seconds"),
+          Effect.ignore,
+        ),
   );
 
   // Registered before the handshake so a session the server opened is ended
@@ -330,6 +350,14 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
   });
 }
 
+async function readStdin(): Promise<string> {
+  const chunks: Array<Buffer> = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
 /** Avoid heavy imports on the ACP first-message path. */
 export async function runAcpMcpCliFastPath(
   command: "acp-mcp-bridge" | "acp-mcp-call",
@@ -353,12 +381,16 @@ export async function runAcpMcpCliFastPath(
     );
     return;
   }
-  const [tool, argumentsJson] = args;
-  if (tool === undefined || argumentsJson === undefined) {
-    process.stderr.write("acp-mcp-call requires <tool> and <arguments-json>.\n");
+  const [tool, argumentsArg] = args;
+  if (tool === undefined || argumentsArg === undefined) {
+    process.stderr.write(
+      "acp-mcp-call requires <tool> and <arguments-json>, or - to read it from stdin.\n",
+    );
     process.exitCode = 2;
     return;
   }
+  // Windows PowerShell 5.1 strips the quotes from JSON passed as an argument; stdin keeps them.
+  const argumentsJson = argumentsArg === "-" ? await readStdin() : argumentsArg;
   let parsed: unknown;
   try {
     parsed = JSON.parse(argumentsJson);
